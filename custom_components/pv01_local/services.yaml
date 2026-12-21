@@ -1,0 +1,3 @@
+collect:
+  name: Collect forecast
+  description: Collect one complete next-day forecast using the configured physical groups and fixed model initialization. Does not retry or overwrite a snapshot.
