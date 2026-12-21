@@ -3,19 +3,24 @@ from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import build_opener, HTTPRedirectHandler
 import asyncio,json,logging,time
 from homeassistant.helpers.event import async_track_time_change
-from .collector import collect,append_snapshot,selected,compare,rollup,dashboard_days,bounds,URL
+from .collector import collect,append_snapshot,selected,compare,rollup,dashboard_days,bounds,URL,reserve_attempt,failure_category
 from .quality import valid_halves,candidates
 from .solar_history import read_history
 UTC=timezone.utc
 _LOG=logging.getLogger(__name__)
 DOMAIN="pv01_local"
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        # Location consent is for the fixed Open-Meteo endpoint only.
+        return None
+
 def fetch(url,params):
     if url!=URL:raise ValueError("unexpected URL")
-    with urlopen(url+'?'+urlencode(params),timeout=30) as resp:
+    with build_opener(NoRedirect()).open(url+'?'+urlencode(params),timeout=30) as resp:
         raw=resp.read(1024*1024+1)
     if len(raw)>1024*1024:raise ValueError("oversized response")
     time.sleep(1)
@@ -35,7 +40,8 @@ async def async_setup_entry(hass,entry):
         attrs=await hass.async_add_executor_job(dashboard_days,private/'forecasts',datetime.now(UTC),zone)
         tomorrow=(datetime.now(UTC).astimezone(zone).date()+timedelta(days=1)).isoformat()
         row=attrs['days'].get(tomorrow)
-        attrs.update(friendly_name='PV-01 Open-Meteo (rå DC)',unit_of_measurement='kWh',baseline='uncalibrated_stc')
+        attrs.update(friendly_name='PV-01 Open-Meteo (raw DC)',unit_of_measurement='kWh',baseline='uncalibrated_stc',
+                     configured_group_count=len(groups),configured_kwp=sum(g['kwp'] for g in groups.values()),model=model)
         hass.states.async_set('sensor.pv01_open_meteo',row['total_kwh'] if row else 'unavailable',attrs)
     async def collect_job(_):
         async with lock:
@@ -45,13 +51,14 @@ async def async_setup_entry(hass,entry):
                 def job():
                     cfg={'model':model,'groups':groups,'latitude':hass.config.latitude,'longitude':hass.config.longitude}
                     if list((private/'forecasts').glob(day.isoformat()+'_*.json')):return
+                    if not reserve_attempt(private/'attempts',day):return
                     append_snapshot(private/'forecasts',collect(cfg,day,zone,run,fetch,lambda:datetime.now(UTC)))
                 if day in attempted or now<run+timedelta(hours=5):return
                 attempted.add(day)
                 await hass.async_add_executor_job(job)
                 await refresh()
-            except Exception:
-                _LOG.warning("PV-01 forecast unavailable; no retry or fallback")
+            except Exception as error:
+                _LOG.warning("PV-01 forecast unavailable (%s); no retry or fallback", failure_category(error))
     async def compare_job(_):
         async with lock:
             try:

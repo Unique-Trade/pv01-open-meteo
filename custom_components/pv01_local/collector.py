@@ -5,10 +5,39 @@ Network and clock are injected for deterministic testing.
 from datetime import datetime, timedelta, time, timezone
 from math import isfinite
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 import json, os, re
 from .model import forecast, open_meteo_azimuth
 UTC=timezone.utc
 URL='https://single-runs-api.open-meteo.com/v1/forecast'
+MAX_HOURLY_SLOTS=400
+
+def failure_category(error):
+    """Allowlisted diagnostics only; never log URLs, coordinates or response bodies."""
+    if isinstance(error,HTTPError):
+        return f'provider_http_{int(error.code)}'
+    if isinstance(error,TimeoutError):return 'provider_timeout'
+    if isinstance(error,URLError):
+        return 'provider_timeout' if isinstance(error.reason,TimeoutError) else 'provider_network'
+    if isinstance(error,json.JSONDecodeError):return 'invalid_json'
+    if isinstance(error,ValueError):return 'invalid_or_incomplete_forecast'
+    if isinstance(error,OSError):return 'local_storage_error'
+    return 'unexpected_error'
+
+def reserve_attempt(directory, day):
+    """Reserve this target day before I/O, including across HA restarts."""
+    directory=Path(directory)
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    path=directory/(day.isoformat()+'.attempted')
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd,'w') as f:
+        f.write('attempted\n')
+        f.flush()
+        os.fsync(f.fileno())
+    return True
 
 def bounds(day, zone):
     return datetime.combine(day,time(),zone).astimezone(UTC),datetime.combine(day+timedelta(days=1),time(),zone).astimezone(UTC)
@@ -39,12 +68,11 @@ def collect(config, day, zone, run, fetch, clock):
     for key,g in groups.items():
         params={'latitude':config['latitude'],'longitude':config['longitude'],'models':config['model'],
                 'run':run.strftime('%Y-%m-%dT%H:%M'),'timezone':'GMT','hourly':'global_tilted_irradiance',
-                'tilt':g['tilt'],'azimuth':open_meteo_azimuth(g['compass_degrees']),
-                'start_date':start.date().isoformat(),'end_date':end.date().isoformat()}
+                'tilt':g['tilt'],'azimuth':open_meteo_azimuth(g['compass_degrees'])}
         data=fetch(URL,params); received=clock()
         if not now<=received<start: raise ValueError('forecast received after cutoff')
         hourly=data.get('hourly',{}); ts=hourly.get('time',[]); vs=hourly.get('global_tilted_irradiance',[])
-        if data.get('utc_offset_seconds')!=0 or data.get('hourly_units',{}).get('global_tilted_irradiance')!='W/m²' or len(ts)!=len(vs) or len(ts)>100: raise ValueError('invalid Open-Meteo contract')
+        if data.get('utc_offset_seconds')!=0 or data.get('hourly_units',{}).get('global_tilted_irradiance')!='W/m²' or len(ts)!=len(vs) or len(ts)>MAX_HOURLY_SLOTS: raise ValueError('invalid Open-Meteo contract')
         vals={}
         for t,v in zip(ts,vs):
             dt=datetime.fromisoformat(t); dt=dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)

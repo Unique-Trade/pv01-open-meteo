@@ -1,13 +1,16 @@
 from datetime import datetime,date,timedelta,timezone
 from zoneinfo import ZoneInfo
 import unittest,tempfile
-from pv01_local.collector import collect,append_snapshot,selected,compare,rollup,bounds
+from pv01_local.collector import collect,append_snapshot,selected,compare,rollup,bounds,reserve_attempt,failure_category
+from urllib.error import HTTPError,URLError
+from pathlib import Path
 UTC=timezone.utc;ZONE=ZoneInfo('Europe/Copenhagen'); DAY=date(2026,12,22)
 S,E=bounds(DAY,ZONE); NOW=S-timedelta(hours=3); RUN=NOW-timedelta(hours=4)
 CFG={'latitude':0,'longitude':0,'model':'test_model','groups':{'a':{'kwp':2,'factor':.8,'tilt':30,'compass_degrees':90},'b':{'kwp':1,'factor':1,'tilt':20,'compass_degrees':270}}}
 def fetch(url,params):
     assert params['timezone']=='GMT'
     assert params['azimuth'] in (-90,90)
+    assert 'start_date' not in params and 'end_date' not in params
     return {'utc_offset_seconds':0,'hourly_units':{'global_tilted_irradiance':'W/m²'},'hourly':{'time':[(S+timedelta(hours=i)).replace(tzinfo=None).isoformat() for i in range(25)],'global_tilted_irradiance':[100]*25}}
 class Tests(unittest.TestCase):
     def record(self):return collect(CFG,DAY,ZONE,RUN,fetch,lambda:NOW)
@@ -41,3 +44,33 @@ class Tests(unittest.TestCase):
             s,e=bounds(d,ZONE);self.assertEqual((e-s).total_seconds()/3600,length)
     def test_invalid_config(self):
         with self.assertRaises(ValueError):collect({**CFG,'latitude':None},DAY,ZONE,RUN,fetch,lambda:NOW)
+    def test_full_single_run_horizon_with_trailing_nulls(self):
+        def full(url,params):
+            self.assertNotIn('start_date',params)
+            self.assertNotIn('end_date',params)
+            # Run starts before target; real API can return 168 rows, including
+            # trailing unavailable forecast hours outside the target day.
+            times=[RUN+timedelta(hours=i) for i in range(168)]
+            vals=[100 if S<t<=E else None for t in times]
+            return {'utc_offset_seconds':0,'hourly_units':{'global_tilted_irradiance':'W/m²'},
+                    'hourly':{'time':[t.replace(tzinfo=None).isoformat() for t in times],'global_tilted_irradiance':vals}}
+        r=collect(CFG,DAY,ZONE,RUN,full,lambda:NOW)
+        self.assertEqual(len(r['slots']),24)
+        self.assertAlmostEqual(r['total_kwh'],6.24)
+    def test_oversized_horizon_rejected(self):
+        def oversize(u,p):
+            d=fetch(u,p)
+            d['hourly']['time']*=17
+            d['hourly']['global_tilted_irradiance']*=17
+            return d
+        with self.assertRaises(ValueError):collect(CFG,DAY,ZONE,RUN,oversize,lambda:NOW)
+    def test_persistent_attempt_reservation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'attempts'
+            self.assertTrue(reserve_attempt(p,DAY))
+            self.assertFalse(reserve_attempt(p,DAY))
+            self.assertTrue(reserve_attempt(p,DAY+timedelta(days=1)))
+    def test_sanitized_errors(self):
+        self.assertEqual(failure_category(HTTPError('https://example.test/private',400,'private',{},None)),'provider_http_400')
+        self.assertEqual(failure_category(URLError('private')),'provider_network')
+        self.assertEqual(failure_category(ValueError('private')),'invalid_or_incomplete_forecast')

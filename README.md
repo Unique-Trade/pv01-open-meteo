@@ -12,3 +12,6 @@ At 21:00 local time, collect the next day's complete UTC hourly tilted irradianc
 
 ## Testing
 Python standard-library unit tests: `python tests/run_tests.py`. HA runtime and live provider contract must be validated on the target installation. 
+
+### 0.1.1
+The Single Runs endpoint rejects calendar-date filters and returns the full model-run horizon. Request the run without `start_date` or `end_date`, bound the response size, then select only the exact target day's complete preceding-hour intervals locally. Failed attempts are reserved persistently for that target date; restarting Home Assistant does not retry them. Error logs contain only allowlisted categories/status codes, never a request URL, provider error body or coordinates. HTTP redirects are not followed.
