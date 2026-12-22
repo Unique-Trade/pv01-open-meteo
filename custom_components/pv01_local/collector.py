@@ -11,6 +11,9 @@ from .model import forecast, open_meteo_azimuth
 UTC=timezone.utc
 URL='https://single-runs-api.open-meteo.com/v1/forecast'
 MAX_HOURLY_SLOTS=400
+MAX_ATTEMPTS=3
+RETRY_BASE_SECONDS=30
+RETRY_MAX_SECONDS=120
 
 def failure_category(error):
     """Allowlisted diagnostics only; never log URLs, coordinates or response bodies."""
@@ -23,6 +26,39 @@ def failure_category(error):
     if isinstance(error,ValueError):return 'invalid_or_incomplete_forecast'
     if isinstance(error,OSError):return 'local_storage_error'
     return 'unexpected_error'
+
+def temporary_provider_failure(error):
+    """Only retry bounded, plausibly transient transport/provider failures."""
+    if isinstance(error,HTTPError):
+        return int(error.code) in (408,425,429,500,502,503,504)
+    return isinstance(error,(TimeoutError,ConnectionError,URLError))
+
+def collect_with_retry(config,day,zone,run,fetch,clock,sleep=None,max_attempts=MAX_ATTEMPTS,
+                       base_delay=RETRY_BASE_SECONDS,max_delay=RETRY_MAX_SECONDS,on_retry=None):
+    """Retry only transient failures, caching successful per-group responses.
+
+    Three attempts maximum, with 30s then 60s exponential delay (capped at 120s).
+    Already successful group requests are reused on a later pass, avoiding duplicate
+    provider calls when a later group times out.
+    """
+    import time as _time
+    sleep=sleep or _time.sleep
+    if isinstance(max_attempts,bool) or not isinstance(max_attempts,int) or max_attempts<1 or max_attempts>3:
+        raise ValueError('max_attempts must be between 1 and 3')
+    cache={}
+    def cached_fetch(url,params):
+        key=(url,tuple(sorted(params.items())))
+        if key not in cache:cache[key]=fetch(url,params)
+        return cache[key]
+    for attempt in range(max_attempts):
+        try:
+            return collect(config,day,zone,run,cached_fetch,clock)
+        except Exception as error:
+            if attempt+1>=max_attempts or not temporary_provider_failure(error):raise
+            delay=min(base_delay*(2**attempt),max_delay)
+            if on_retry:on_retry(attempt+1,error,delay)
+            sleep(delay)
+    raise RuntimeError('unreachable retry state')
 
 def reserve_attempt(directory, day):
     """Reserve this target day before I/O, including across HA restarts."""
@@ -168,10 +204,12 @@ def rollup(days):
 def dashboard_days(directory,now,zone):
     """Only original complete snapshots; matches optional solar card entity attribute."""
     day=now.astimezone(zone).date(); days={}
+    statuses={}
     for offset in (-1,0,1):
         target=day+timedelta(days=offset)
+        files=list(Path(directory).glob(target.isoformat()+'_*.json'))
         records=[]
-        for p in Path(directory).glob(target.isoformat()+'_*.json'):
+        for p in files:
             try:
                 if p.stat().st_size<=128*1024:
                     r=json.loads(p.read_text())
@@ -179,4 +217,9 @@ def dashboard_days(directory,now,zone):
             except (OSError,ValueError,TypeError,KeyError):continue
         row=selected(records,target,zone)
         if row:days[target.isoformat()]={k:row[k] for k in ('captured_at','slots','model','model_initialization_utc','total_kwh')}
-    return {'days':days}
+        latest=max((r.get('captured_at') for r in records if isinstance(r.get('captured_at'),str)),default=None)
+        statuses[target.isoformat()]={'status':'valid' if row else ('stale' if files else 'missing'),
+                                      'captured_at':row['captured_at'] if row else latest}
+    latest_valid=max(({'target_date':k,**v,'total_kwh':days[k]['total_kwh']} for k,v in statuses.items()
+                      if v['status']=='valid'),key=lambda r:r['captured_at'],default=None)
+    return {'days':days,'forecast_status_by_date':statuses,'last_valid_forecast':latest_valid}
