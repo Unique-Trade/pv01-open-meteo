@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 from urllib.request import build_opener, HTTPRedirectHandler
 import asyncio,json,logging,time
 from homeassistant.helpers.event import async_track_time_change
-from .collector import collect,append_snapshot,selected,compare,rollup,dashboard_days,bounds,URL,reserve_attempt,failure_category
+from .collector import collect_with_retry,append_snapshot,selected,compare,rollup,dashboard_days,bounds,URL,reserve_attempt,failure_category
 from .quality import valid_halves,candidates
 from .solar_history import read_history
 UTC=timezone.utc
@@ -38,10 +38,15 @@ async def async_setup_entry(hass,entry):
     lock=asyncio.Lock()
     async def refresh():
         attrs=await hass.async_add_executor_job(dashboard_days,private/'forecasts',datetime.now(UTC),zone)
-        tomorrow=(datetime.now(UTC).astimezone(zone).date()+timedelta(days=1)).isoformat()
+        local_day=datetime.now(UTC).astimezone(zone).date()
+        today=local_day.isoformat()
+        tomorrow=(local_day+timedelta(days=1)).isoformat()
         row=attrs['days'].get(tomorrow)
+        statuses=attrs['forecast_status_by_date']
         attrs.update(friendly_name='PV-01 Open-Meteo (raw DC)',unit_of_measurement='kWh',baseline='uncalibrated_stc',
-                     configured_group_count=len(groups),configured_kwp=sum(g['kwp'] for g in groups.values()),model=model)
+                     configured_group_count=len(groups),configured_kwp=sum(g['kwp'] for g in groups.values()),model=model,
+                     forecast_target_date=tomorrow,forecast_status=statuses[tomorrow]['status'],
+                     forecast_status_today=statuses[today]['status'])
         hass.states.async_set('sensor.pv01_open_meteo',row['total_kwh'] if row else 'unavailable',attrs)
     async def collect_job(_):
         async with lock:
@@ -52,13 +57,20 @@ async def async_setup_entry(hass,entry):
                     cfg={'model':model,'groups':groups,'latitude':hass.config.latitude,'longitude':hass.config.longitude}
                     if list((private/'forecasts').glob(day.isoformat()+'_*.json')):return
                     if not reserve_attempt(private/'attempts',day):return
-                    append_snapshot(private/'forecasts',collect(cfg,day,zone,run,fetch,lambda:datetime.now(UTC)))
+                    def retry_log(attempt,error,delay):
+                        _LOG.warning("PV-01 retry target_date=%s retry=%s/%s delay_seconds=%s category=%s",
+                                     day.isoformat(),attempt,2,delay,failure_category(error))
+                    append_snapshot(private/'forecasts',collect_with_retry(
+                        cfg,day,zone,run,fetch,lambda:datetime.now(UTC),on_retry=retry_log))
                 if day in attempted or now<run+timedelta(hours=5):return
                 attempted.add(day)
                 await hass.async_add_executor_job(job)
                 await refresh()
             except Exception as error:
-                _LOG.warning("PV-01 forecast unavailable (%s); no retry or fallback", failure_category(error))
+                _LOG.warning("PV-01 forecast collection failed target_date=%s category=%s; bounded retries exhausted or failure non-transient",
+                             day.isoformat() if 'day' in locals() else 'unknown',failure_category(error))
+                try:await refresh()
+                except Exception:_LOG.warning("PV-01 status refresh unavailable after collection failure")
     async def compare_job(_):
         async with lock:
             try:
